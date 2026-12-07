@@ -6,3 +6,5 @@ __pycache__/
 .ipynb_checkpoints/
 .venv/
 mise.local.toml
+runs_*/
+results_*/

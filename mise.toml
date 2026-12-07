@@ -17,6 +17,18 @@ run = "bash scripts/get_ucf101.sh data"
 description = "Kinetics-head predictions on validation videos (pipeline check)"
 run = "python infer.py --split validation --n 8"
 
+[tasks.all]
+description = "Milestone 2: train k=0,1,2, benchmark GPU cost, build results/ (overrides: `mise run all epochs=10`)"
+run = "bash scripts/run_all.sh"
+
+[tasks.benchmark]
+description = "GPU cost of one training step per k, on synthetic batches"
+run = "python benchmark.py"
+
+[tasks.report]
+description = "Tables and figures from runs/ into results/"
+run = "python report.py"
+
 [tasks.train]
 description = "Train a strategy; extra args are config overrides: `mise run train k=1`"
 run = "python train.py --set"
