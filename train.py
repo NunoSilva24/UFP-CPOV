@@ -32,7 +32,7 @@ def amp_setup(device):
 @torch.no_grad()
 def evaluate(model, loader, device, amp_dtype):
     model.eval()
-    total_loss, labels, preds = 0.0, [], []
+    total_loss, labels, preds, confs = 0.0, [], [], []
     for x, y in loader:
         x, y = x.to(device, non_blocking=True), y.to(device, non_blocking=True)
         with torch.autocast(device.type, dtype=amp_dtype, enabled=amp_dtype != torch.float32):
@@ -40,9 +40,11 @@ def evaluate(model, loader, device, amp_dtype):
         total_loss += F.cross_entropy(logits.float(), y, reduction="sum").item()
         labels.append(y.cpu().numpy())
         preds.append(logits.argmax(1).cpu().numpy())
-    labels, preds = np.concatenate(labels), np.concatenate(preds)
+        confs.append(logits.float().softmax(1).max(1).values.cpu().numpy())
+    labels, preds, confs = np.concatenate(labels), np.concatenate(preds), np.concatenate(confs)
     return {"loss": total_loss / len(labels), "acc": accuracy_score(labels, preds),
-            "macro_f1": f1_score(labels, preds, average="macro"), "y": labels, "p": preds}
+            "macro_f1": f1_score(labels, preds, average="macro"),
+            "y": labels, "p": preds, "conf": confs}
 
 
 def main():
@@ -85,7 +87,9 @@ def main():
     for epoch in range(1, cfg["epochs"] + 1):
         model.train()  # no dropout in this checkpoint; the frozen prefix builds no autograd graph
         t0, run_loss, run_correct, seen = time.perf_counter(), 0.0, 0, 0
+        data_wait, t_ready = 0.0, time.perf_counter()
         for step, (x, y) in enumerate(train_loader, 1):
+            data_wait += time.perf_counter() - t_ready  # time blocked on the DataLoader (decoding)
             x, y = x.to(device, non_blocking=True), y.to(device, non_blocking=True)
             with torch.autocast(device.type, dtype=amp_dtype, enabled=amp_dtype != torch.float32):
                 logits = model(pixel_values=x).logits
@@ -98,17 +102,20 @@ def main():
                 scaler.update()
                 optimizer.zero_grad(set_to_none=True)
                 scheduler.step()
-            run_loss += loss.item() * len(y)
+            run_loss += loss.item() * len(y)  # .item() syncs the GPU, so data_wait is accurate
             run_correct += (logits.argmax(1) == y).sum().item()
             seen += len(y)
+            t_ready = time.perf_counter()
         if device.type == "cuda":
             torch.cuda.synchronize()
-        train_time += time.perf_counter() - t0  # training only, validation excluded
+        epoch_time = time.perf_counter() - t0
+        train_time += epoch_time  # training only, validation excluded
 
         val = evaluate(model, val_loader, device, amp_dtype)
         history.append({"epoch": epoch, "train_loss": run_loss / seen,
                         "train_acc": run_correct / seen, "val_loss": val["loss"],
-                        "val_acc": val["acc"], "val_macro_f1": val["macro_f1"]})
+                        "val_acc": val["acc"], "val_macro_f1": val["macro_f1"],
+                        "epoch_time_s": round(epoch_time, 1), "data_wait_s": round(data_wait, 1)})
         print(" | ".join(f"{name} {v:.4f}" if isinstance(v, float) else f"{name} {v}"
                          for name, v in history[-1].items()))
 
@@ -126,10 +133,16 @@ def main():
     peak_mem = round(torch.cuda.max_memory_allocated() / 2**30, 2) if device.type == "cuda" else None
     val = evaluate(load_trainable(model, out / "best.pt"), val_loader, device, amp_dtype)
     labels = list(range(len(cfg["classes"])))
+    # one row per validation video (same order as splits/validation.csv) for error analysis
+    pred_df = splits["validation"][["path", "cls"]].assign(
+        pred=[cfg["classes"][i] for i in val["p"]], confidence=val["conf"].round(4))
+    pred_df.to_csv(out / "val_predictions.csv", index=False)
     results = {
         "config": cfg, "env": env_info(), "parameters": params,
         "epochs_run": len(history), "best_epoch": best_epoch,
-        "train_time_s": round(train_time, 1), "peak_gpu_mem_gb": peak_mem,
+        "train_time_s": round(train_time, 1),
+        "train_time_per_epoch_s": round(train_time / len(history), 1),
+        "peak_gpu_mem_gb": peak_mem,
         "val": {"acc": val["acc"], "macro_f1": val["macro_f1"], "loss": val["loss"],
                 "report": classification_report(val["y"], val["p"], labels=labels,
                                                 target_names=cfg["classes"], output_dict=True,

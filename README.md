@@ -2,7 +2,8 @@
 
 VCOP 2026/27 (UFP). Effect of unfreezing the last *k* ∈ {0, 1, 2} Transformer blocks of
 `MCG-NJU/videomae-base-finetuned-kinetics` on accuracy and compute cost.
-**Current state: Milestone 1** (pipeline + strategy k=0).
+**Current state: Milestone 2** (k = 0, 1, 2 trained and compared on validation; the test split is
+still untouched — it is only used for the final evaluation).
 
 ```
 pyproject.toml         dependencies (uv.lock pins exact versions); mise.toml: Python, uv, tasks
@@ -13,7 +14,12 @@ vcop/model.py          VideoMAE + Linear(768, 10), k-block unfreezing, optimiser
 vcop/utils.py          config overrides, seeding, environment info
 train.py               train on train, model selection on validation (test is never read)
 infer.py               top-3 predictions on sample videos (Kinetics head or trained head)
+benchmark.py           GPU cost of one training step per k on synthetic batches (no dataset)
+report.py              runs/ -> results/: comparison table, confusion matrices, curves
 scripts/get_ucf101.sh  download UCF101 and extract the 10 classes
+scripts/run_all.sh     train k=0,1,2 with the same config + benchmark + report
+notebooks/             colab_milestone2.ipynb: the whole Milestone 2 pipeline on Colab
+results/               tables, figures and raw metrics of the runs (committed)
 ```
 
 ## Setup
@@ -45,12 +51,28 @@ python infer.py --split validation --n 8              # 1. sanity check   (mise 
 python train.py --set k=0 debug_per_class=4 epochs=2  # 2. smoke test     (mise run train k=0 debug_per_class=4 epochs=2)
 python train.py --set k=0                             # 3. strategy A     (mise run train k=0)
 python infer.py --split validation --n 8 --weights runs/k0/best.pt
+bash scripts/run_all.sh                               # Milestone 2: k=0,1,2 + benchmark + report
 ```
 Any config key can be overridden with `--set key=value`. Each run writes to `runs/k<k>/`:
 `best.pt` (only the trained weights: head + unfrozen blocks, a few KB for k=0) and
 `metrics.json` (config, library versions, GPU, total/trainable parameters, epochs run, best
-epoch, training time, peak GPU memory, per-epoch history, validation per-class report and
-confusion matrix).
+epoch, training time and time per epoch, time spent waiting for data, peak GPU memory,
+per-epoch history, validation per-class report and confusion matrix), plus
+`val_predictions.csv` (true class, prediction and confidence of every validation video, for
+the error analysis).
+
+**Milestone 2 in one command** (same overrides apply to all three strategies, so `k` stays the
+only variable; run all three on the same GPU type):
+```bash
+bash scripts/run_all.sh                     # real runs -> runs/ and results/
+bash scripts/run_all.sh epochs=10           # shorter, if the session time is limited
+RUNS=runs_smoke OUT=results_smoke bash scripts/run_all.sh debug_per_class=4 epochs=2   # smoke test
+```
+It runs `train.py` for k=0,1,2, then `benchmark.py` (GPU cost per training step on random
+tensors of the real input shape, with no video decoding) and `report.py`, which writes
+`results/comparison.md`, `per_class.md`, `top_confusions.md`, `confusion_k*.png`, `curves.png`
+and copies the raw `metrics.json`. The Colab version is `notebooks/colab_milestone2.ipynb`.
+`report.py` needs matplotlib for the figures (preinstalled on Colab; locally `uv add matplotlib`).
 
 Step 1 checks the preprocessing before any training: with the original Kinetics-400 head,
 classes that also exist in Kinetics (playing guitar, playing violin, brushing teeth, push up,
@@ -83,3 +105,40 @@ These values are a starting point and may only be changed based on **validation*
   backbone when k=0.
 - Frozen layers before the first trainable one build no autograd graph, so k=0 stores no
   backbone activations. Training cost therefore grows with k, as intended for the comparison.
+
+## Milestone 2 — preliminary results (validation only)
+
+The numbers are generated, not typed: after the runs, `results/comparison.md` holds the
+comparison table (trainable parameters, accuracy, macro-F1, training time, time per epoch,
+peak GPU memory, epochs run, GPU), `results/per_class.md` the per-class precision/recall/F1,
+`results/top_confusions.md` the most frequent class confusions, and `results/confusion_k*.png`
+and `results/curves.png` the confusion matrices and learning curves. Paste the table here once
+the runs are done:
+
+<!-- TODO(after the Colab runs): paste results/comparison.md and the discussion of results -->
+
+All values come from **validation**; nothing here was computed on the test split.
+
+## Known problems and limitations (Milestone 2)
+
+- **Small validation set.** 200 videos from 4 groups per class: one video is 0.5 pp of accuracy,
+  so differences of a few points between k=0, 1 and 2 may be noise. Only seed 42 is used; if
+  time allows, repeat with other seeds before claiming that one k is better.
+- **Training time is not comparable by itself.** Early stopping makes the strategies run a
+  different number of epochs, so compare *time per epoch* (and the synthetic benchmark), not the
+  total.
+- **Data loading hides the compute cost.** Colab has 2 CPUs and every epoch decodes the videos
+  again, so the GPU can sit idle waiting for data. `metrics.json` records the time spent waiting
+  (`data_wait_s`) and `benchmark.py` measures the GPU step without data loading; both are needed
+  to read the cost of k correctly.
+- **Peak memory** in `metrics.json` also includes the validation passes; the synthetic benchmark
+  isolates the training step.
+- **Hardware.** fp16 (T4) and bf16 (L4/A100) are not comparable; all three strategies must run in
+  the same GPU type. GPU kernels are not fully deterministic, so repeated runs differ slightly.
+- **One configuration for every k** (learning rates were not tuned per strategy), as the
+  assignment asks; the blocks' learning rate (5e-5) may favour or hurt k=1,2 and is a candidate
+  for a documented follow-up experiment, separate from the main one.
+- **Frozen `fc_norm`.** The pretrained pooling LayerNorm stays frozen for all k (documented
+  above), so "trainable" means head + the last k blocks only.
+- **Temporal sampling** (`dense` vs `uniform`) was set from the checkpoint's training recipe and
+  not yet compared on validation; this is the first complementary experiment to run.
